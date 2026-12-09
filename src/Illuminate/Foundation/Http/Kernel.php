@@ -252,7 +252,17 @@ class Kernel implements KernelContract
                 continue;
             }
 
-            [$name] = $this->parseMiddleware($middleware);
+            if ($this::class === self::class) {
+                $separator = strpos($middleware, ':');
+                $name = $separator === false ? $middleware : substr($middleware, 0, $separator);
+            } else {
+                [$name] = $this->parseMiddleware($middleware);
+            }
+
+            if (is_string($name) && $this->app instanceof \Illuminate\Container\Container &&
+                $this->app->skipPlainMiddlewareTermination($name)) {
+                continue;
+            }
 
             $instance = $this->app->make($name);
 
@@ -318,6 +328,10 @@ class Kernel implements KernelContract
      */
     protected function parseMiddleware($middleware)
     {
+        if (is_string($middleware) && ! str_contains($middleware, ':')) {
+            return [$middleware, []];
+        }
+
         [$name, $parameters] = array_pad(explode(':', $middleware, 2), 2, []);
 
         if (is_string($parameters)) {

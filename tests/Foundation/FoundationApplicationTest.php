@@ -62,6 +62,40 @@ class FoundationApplicationTest extends TestCase
         $this->assertNotSame($instance, $app->make(AbstractClass::class));
     }
 
+    public function testResolvingAnExistingSingletonStillInvokesBeforeResolvingCallbacks()
+    {
+        $app = new Application;
+        $app->instance('service', new stdClass);
+        $app->alias('service', 'alias');
+
+        $replacement = new stdClass;
+        $app->beforeResolving('service', function ($abstract, $parameters, $container) use ($replacement) {
+            $container->instance($abstract, $replacement);
+        });
+
+        $this->assertSame($replacement, $app->make('alias'));
+    }
+
+    public function testExistingSingletonDoesNotOverrideContextualBindings()
+    {
+        $app = new Application;
+        $original = new stdClass;
+        $replacement = new stdClass;
+        $app->instance(stdClass::class, $original);
+
+        $consumer = new class($original)
+        {
+            public function __construct(public stdClass $dependency)
+            {
+            }
+        };
+
+        $app->when($consumer::class)->needs(stdClass::class)->give(fn () => $replacement);
+
+        $this->assertSame($replacement, $app->make($consumer::class)->dependency);
+        $this->assertSame($original, $app->make(stdClass::class));
+    }
+
     public function testSingletonsAreCreatedWhenServiceProviderIsRegistered()
     {
         $app = new Application;

@@ -66,6 +66,72 @@ class ContainerTest extends TestCase
         $this->assertTrue($container->isShared(ContainerConcreteStub::class));
     }
 
+    public function testCompiledConstructorPlanUsesCurrentContextAndParameterOverrides()
+    {
+        $container = new Container;
+        $container->bind(IContainerContractStub::class, ContainerImplementationStub::class);
+
+        $this->assertInstanceOf(ContainerImplementationStub::class, $container->make(ContainerDependentStub::class)->impl);
+        $this->assertInstanceOf(ContainerImplementationStub::class, $container->make(ContainerDependentStub::class)->impl);
+
+        $container->when(ContainerDependentStub::class)->needs(IContainerContractStub::class)
+            ->give(ContainerImplementationStubTwo::class);
+
+        $this->assertInstanceOf(ContainerImplementationStubTwo::class, $container->make(ContainerDependentStub::class)->impl);
+
+        $override = new ContainerImplementationStub;
+        $this->assertSame($override, $container->makeWith(ContainerDependentStub::class, ['impl' => $override])->impl);
+    }
+
+    public function testCompiledConstructorPlanHandlesOptionalClassesPrimitiveDefaultsAndBeforeResolving()
+    {
+        $container = new Container;
+        $singleton = new ContainerConcreteStub;
+        $container->instance(ContainerConcreteStub::class, $singleton);
+
+        $first = $container->make(ContainerCompiledOptionalAndDefaultStub::class);
+        $second = $container->make(ContainerCompiledOptionalAndDefaultStub::class);
+
+        $this->assertSame($singleton, $first->concrete);
+        $this->assertNull($first->optional);
+        $this->assertSame('default', $first->prefix);
+        $this->assertSame([], $first->tags);
+
+        $this->assertSame($singleton, $second->concrete);
+        $this->assertNull($second->optional);
+        $this->assertSame('default', $second->prefix);
+        $this->assertSame([], $second->tags);
+
+        $override = $container->makeWith(ContainerCompiledOptionalAndDefaultStub::class, [
+            'prefix' => 'override',
+            'tags' => ['a', 'b'],
+        ]);
+        $this->assertSame('override', $override->prefix);
+        $this->assertSame(['a', 'b'], $override->tags);
+
+        $container->singleton(IContainerContractStub::class, ContainerImplementationStub::class);
+        $withBoundOptional = $container->make(ContainerCompiledOptionalAndDefaultStub::class);
+        $this->assertInstanceOf(ContainerImplementationStub::class, $withBoundOptional->optional);
+
+        $container->when(ContainerCompiledOptionalAndDefaultStub::class)
+            ->needs(IContainerContractStub::class)
+            ->give(ContainerImplementationStubTwo::class);
+        $container->when(ContainerCompiledOptionalAndDefaultStub::class)
+            ->needs('$prefix')
+            ->give('contextual');
+
+        $contextual = $container->make(ContainerCompiledOptionalAndDefaultStub::class);
+        $this->assertInstanceOf(ContainerImplementationStubTwo::class, $contextual->optional);
+        $this->assertSame('contextual', $contextual->prefix);
+
+        $beforeCount = 0;
+        $container->beforeResolving(ContainerConcreteStub::class, function () use (&$beforeCount) {
+            $beforeCount++;
+        });
+        $this->assertSame($singleton, $container->make(ContainerConcreteStub::class));
+        $this->assertSame(1, $beforeCount);
+    }
+
     public function testBindIfDoesntRegisterIfServiceAlreadyRegistered()
     {
         $container = new Container;
@@ -983,6 +1049,17 @@ class ContainerDependentStub
     public function __construct(IContainerContractStub $impl)
     {
         $this->impl = $impl;
+    }
+}
+
+class ContainerCompiledOptionalAndDefaultStub
+{
+    public function __construct(
+        public ContainerConcreteStub $concrete,
+        public ?IContainerContractStub $optional = null,
+        public string $prefix = 'default',
+        public array $tags = [],
+    ) {
     }
 }
 
