@@ -10,6 +10,7 @@ use Illuminate\Support\DateFactory;
  *
  * @method static mixed use(mixed $handler)
  * @method static void useDefault()
+ * @method static bool usesDefaultHandler()
  * @method static void useCallable(callable $callable)
  * @method static void useClass(string $dateClass)
  * @method static void useFactory(object $factory)
@@ -109,6 +110,18 @@ use Illuminate\Support\DateFactory;
 class Date extends Facade
 {
     const DEFAULT_FACADE = DateFactory::class;
+
+    /**
+     * Return the already-resolved default factory without resolving a new facade root.
+     *
+     * @internal
+     */
+    public static function getResolvedDateFactory(): ?DateFactory
+    {
+        $factory = static::$resolvedInstance['date'] ?? null;
+
+        return $factory instanceof DateFactory && $factory::class === DateFactory::class ? $factory : null;
+    }
 
     /**
      * Get the registered name of the component.
