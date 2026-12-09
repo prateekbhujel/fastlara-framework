@@ -32,6 +32,13 @@ class ConnectionFactory
         $this->container = $container;
     }
 
+    /** @internal */
+    public function canUseManagedReadStatements(string $driver = 'mysql'): bool
+    {
+        return $this::class === self::class && ! $this->container->bound('db.connector.'.$driver) &&
+            Connection::getResolver($driver) === null;
+    }
+
     /**
      * Establish a PDO connection based on the configuration.
      *

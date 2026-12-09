@@ -16,18 +16,27 @@ use Illuminate\Database\Concerns\ExplainsQueries;
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Database\Eloquent\Relations\Relation;
+use Illuminate\Database\MySqlConnection;
 use Illuminate\Database\PostgresConnection;
 use Illuminate\Database\Query\Grammars\Grammar;
+use Illuminate\Database\Query\Grammars\MySqlGrammar;
+use Illuminate\Database\Query\Grammars\SQLiteGrammar;
+use Illuminate\Database\Query\Processors\MySqlProcessor;
 use Illuminate\Database\Query\Processors\Processor;
+use Illuminate\Database\Query\Processors\SQLiteProcessor;
+use Illuminate\Database\SQLiteConnection;
 use Illuminate\Pagination\Paginator;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Enumerable;
 use Illuminate\Support\LazyCollection;
 use Illuminate\Support\Str;
 use Illuminate\Support\Traits\ForwardsCalls;
 use Illuminate\Support\Traits\Macroable;
 use InvalidArgumentException;
 use LogicException;
+use ReflectionClass;
+use ReflectionFunction;
 use RuntimeException;
 use UnitEnum;
 
@@ -1452,10 +1461,33 @@ class Builder implements BuilderContract
             $values = $values->toArray();
         }
 
-        $values = Arr::flatten($values);
+        $integers = null;
 
-        foreach ($values as &$value) {
-            $value = (int) ($value instanceof BackedEnum ? $value->value : $value);
+        if (is_array($values) && $this->usesStandardBindingCaster()) {
+            $integers = [];
+
+            foreach ($values as $value) {
+                if (is_int($value)) {
+                    $integers[] = $value;
+                } elseif (is_scalar($value) || $value === null ||
+                    ($value instanceof BackedEnum && ! $value instanceof Enumerable)) {
+                    $integers[] = (int) ($value instanceof BackedEnum ? $value->value : $value);
+                } else {
+                    $integers = null;
+
+                    break;
+                }
+            }
+        }
+
+        if ($integers !== null) {
+            $values = $integers;
+        } else {
+            $values = Arr::flatten($values);
+
+            foreach ($values as &$value) {
+                $value = (int) ($value instanceof BackedEnum ? $value->value : $value);
+            }
         }
 
         $this->wheres[] = compact('type', 'column', 'values', 'boolean');
@@ -3506,9 +3538,171 @@ class Builder implements BuilderContract
      */
     protected function runSelect()
     {
+        if ($this::class === self::class &&
+            ($this->connection::class === MySqlConnection::class || $this->connection::class === SQLiteConnection::class) &&
+            $this->connection->wantsPreparedReads() &&
+            ($prepared = $this->preparedReadMetadata()) !== null) {
+            return $this->connection->selectManagedRows(
+                $this->toSql(), $this->bindings['where'],
+                $prepared[0], $prepared[1],
+            );
+        }
+
         return $this->connection->select(
             $this->toSql(), $this->getBindings(), ! $this->useWritePdo
         );
+    }
+
+    /**
+     * Only ordinary single-table reads with validated AND predicates and plain
+     * ORDER BY columns may share the native statement cache.
+     *
+     * @return array{0: array<int, int>, 1: int}|null
+     */
+    private function preparedReadMetadata(): ?array
+    {
+        static $validTables = [];
+        static $validColumns = [];
+
+        $validGrammar = match ($this->connection::class) {
+            MySqlConnection::class => $this->grammar::class === MySqlGrammar::class && $this->processor::class === MySqlProcessor::class,
+            SQLiteConnection::class => $this->grammar::class === SQLiteGrammar::class && $this->processor::class === SQLiteProcessor::class,
+            default => false,
+        };
+
+        if (! $validGrammar || ! $this->hasPlainSelectShape() || ! $this->connection->canSelectJoinedRows() ||
+            ! is_string($this->from) ||
+            ($this->limit !== null && (! is_int($this->limit) || $this->limit < 0)) ||
+            ($this->offset !== null && (! is_int($this->offset) || $this->offset < 0)) ||
+            $this->wheres === [] || count($this->wheres) > 16) {
+            return null;
+        }
+
+        if (! ($validTables[$this->from] ??= (preg_match('/\A[A-Za-z_][A-Za-z0-9_]*\z/', $this->from) === 1))) {
+            if (count($validTables) > 512) {
+                $validTables = [];
+            }
+
+            return null;
+        }
+
+        if (count($validTables) > 512) {
+            $validTables = [$this->from => true];
+        }
+
+        if ($this->bindings['select'] !== [] || $this->bindings['from'] !== [] ||
+            $this->bindings['join'] !== [] || $this->bindings['groupBy'] !== [] ||
+            $this->bindings['having'] !== [] || $this->bindings['order'] !== [] ||
+            $this->bindings['union'] !== [] || $this->bindings['unionOrder'] !== []) {
+            return null;
+        }
+
+        if (! empty($this->orders)) {
+            if (! is_array($this->orders) || count($this->orders) > 8) {
+                return null;
+            }
+
+            foreach ($this->orders as $order) {
+                $column = $order['column'] ?? null;
+
+                if (isset($order['type']) || ! is_string($column) ||
+                    ! ($validColumns[$column] ??= (preg_match('/\A(?:[A-Za-z_][A-Za-z0-9_]*\.)?[A-Za-z_][A-Za-z0-9_]*\z/', $column) === 1)) ||
+                    ! in_array(strtolower((string) ($order['direction'] ?? '')), ['asc', 'desc'], true)) {
+                    if (count($validColumns) > 512) {
+                        $validColumns = [];
+                    }
+
+                    return null;
+                }
+            }
+        }
+
+        $expectedBindings = 0;
+        $inRawValues = [];
+        $inRawOffset = 0;
+        $hasInRaw = false;
+
+        foreach ($this->wheres as $where) {
+            $column = $where['column'] ?? null;
+
+            if (($where['boolean'] ?? null) !== 'and' || ! is_string($column) ||
+                ! ($validColumns[$column] ??= (preg_match('/\A(?:[A-Za-z_][A-Za-z0-9_]*\.)?[A-Za-z_][A-Za-z0-9_]*\z/', $column) === 1))) {
+                if (count($validColumns) > 512) {
+                    $validColumns = [];
+                }
+
+                return null;
+            }
+
+            $type = $where['type'] ?? null;
+
+            if ($type === 'Basic') {
+                if (! in_array($where['operator'] ?? null, ['=', '>', '<', '>=', '<=', '!=', '<>'], true) ||
+                    (! is_int($where['value'] ?? null) && ! is_string($where['value'] ?? null))) {
+                    return null;
+                }
+
+                $expectedBindings++;
+            } elseif ($type === 'Null' || $type === 'NotNull') {
+                continue;
+            } elseif ($type === 'InRaw') {
+                if ($hasInRaw || ! isset($where['values']) || ! is_array($where['values']) ||
+                    count($where['values']) > 32) {
+                    return null;
+                }
+
+                foreach ($where['values'] as $inValue) {
+                    if (! is_int($inValue)) {
+                        return null;
+                    }
+                }
+
+                if ($where['values'] !== []) {
+                    $inRawValues = $where['values'];
+                    $inRawOffset = $expectedBindings;
+                    $hasInRaw = true;
+                }
+            } else {
+                return null;
+            }
+        }
+
+        if (count($validColumns) > 512) {
+            $validColumns = [];
+        }
+
+        $bindings = $this->bindings['where'];
+
+        if (count($bindings) !== $expectedBindings || ! array_is_list($bindings)) {
+            return null;
+        }
+
+        foreach ($bindings as $binding) {
+            if (! is_int($binding) && ! is_string($binding)) {
+                return null;
+            }
+        }
+
+        return [$inRawValues, $inRawOffset];
+    }
+
+    /** @internal */
+    public function canUseJoinedHydration(): bool
+    {
+        return $this->hasPlainSelectShape() && $this->wheres === [] && $this->getBindings() === [];
+    }
+
+    private function hasPlainSelectShape(): bool
+    {
+        return $this::class === self::class &&
+            ($this->columns === null || $this->columns === ['*']) &&
+            ! $this->distinct &&
+            $this->aggregate === null && $this->indexHint === null &&
+            $this->joins === null && $this->groups === null && $this->havings === null &&
+            $this->unions === null && $this->groupLimit === null &&
+            $this->lock === null && $this->timeout === null &&
+            $this->beforeQueryCallbacks === [] && $this->afterQueryCallbacks === [] &&
+            ! $this->useWritePdo;
     }
 
     /**
@@ -4593,10 +4787,29 @@ class Builder implements BuilderContract
         }
 
         if (is_array($value)) {
-            $this->bindings[$type] = array_values(array_map(
-                $this->castBinding(...),
-                array_merge($this->bindings[$type], $value),
-            ));
+            if (is_array($this->bindings[$type]) && $this->usesStandardBindingCaster()) {
+                $previous = $this->bindings[$type];
+
+                if (! array_is_list($previous) || ! array_is_list($value)) {
+                    $value = array_merge($previous, $value);
+                    $previous = [];
+                }
+
+                $bindings = [];
+
+                foreach ([$previous, $value] as $batch) {
+                    foreach ($batch as $binding) {
+                        $bindings[] = $binding instanceof UnitEnum ? $this->castBinding($binding) : $binding;
+                    }
+                }
+
+                $this->bindings[$type] = $bindings;
+            } else {
+                $this->bindings[$type] = array_values(array_map(
+                    $this->castBinding(...),
+                    array_merge($this->bindings[$type], $value),
+                ));
+            }
         } else {
             $this->bindings[$type][] = $this->castBinding($value);
         }
@@ -4636,6 +4849,18 @@ class Builder implements BuilderContract
      */
     public function cleanBindings(array $bindings)
     {
+        if ($this->usesStandardBindingCaster()) {
+            $clean = [];
+
+            foreach ($bindings as $binding) {
+                if (! $binding instanceof ExpressionContract) {
+                    $clean[] = $binding instanceof UnitEnum ? $this->castBinding($binding) : $binding;
+                }
+            }
+
+            return $clean;
+        }
+
         return (new Collection($bindings))
             ->reject(function ($binding) {
                 return $binding instanceof ExpressionContract;
@@ -4643,6 +4868,27 @@ class Builder implements BuilderContract
             ->map($this->castBinding(...))
             ->values()
             ->all();
+    }
+
+    /**
+     * Determine whether binding conversion has the stock, side-effect-free behavior.
+     */
+    private function usesStandardBindingCaster(): bool
+    {
+        if ($this::class !== self::class) {
+            return false;
+        }
+
+        static $standard;
+
+        if ($standard === null) {
+            $collections = dirname((new ReflectionClass(Arr::class))->getFileName());
+
+            $standard = (new ReflectionFunction('Illuminate\Support\enum_value'))->getFileName() === $collections.'/functions.php' &&
+                (new ReflectionFunction('value'))->getFileName() === $collections.'/helpers.php';
+        }
+
+        return $standard;
     }
 
     /**

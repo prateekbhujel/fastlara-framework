@@ -7,6 +7,7 @@ use Closure;
 use DateTimeInterface;
 use Exception;
 use Illuminate\Contracts\Events\Dispatcher;
+use Illuminate\Database\Connectors\ConnectionFactory;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Database\Events\StatementPrepared;
 use Illuminate\Database\Events\TransactionBeginning;
@@ -19,6 +20,7 @@ use Illuminate\Database\Query\Grammars\Grammar as QueryGrammar;
 use Illuminate\Database\Query\Processors\Processor;
 use Illuminate\Database\Schema\Builder as SchemaBuilder;
 use Illuminate\Support\Arr;
+use Illuminate\Support\Env;
 use Illuminate\Support\InteractsWithTime;
 use Illuminate\Support\Traits\Macroable;
 use PDO;
@@ -41,6 +43,30 @@ class Connection implements ConnectionInterface
      * @var \PDO|(\Closure(): \PDO)
      */
     protected $pdo;
+
+    /**
+     * Maximum number of cached prepared read statements per connection.
+     */
+    private const MAX_PREPARED_READ_STATEMENTS = 32;
+
+    /**
+     * Prepared statements for eligible model reads on the current PDO only.
+     *
+     * @var array<string, PDOStatement>
+     */
+    private array $preparedReadStatements = [];
+
+    private ?PDO $preparedPdoVerified = null;
+
+    private bool $readingManagedRows = false;
+
+    private bool $resolvingSelectPdo = false;
+
+    private bool $preparedPdoExposed = true;
+
+    private bool $reusePreparedReads = false;
+
+    private bool $reusePreparedJoins = false;
 
     /**
      * The active PDO connection used for reads.
@@ -229,6 +255,19 @@ class Connection implements ConnectionInterface
     {
         $this->pdo = $pdo;
 
+        if ($this::class === MySqlConnection::class || $this::class === SQLiteConnection::class) {
+            $driver = $this::class === MySqlConnection::class ? 'mysql' : 'sqlite';
+            $this->reusePreparedReads = in_array(Env::get('FASTLARA_PREPARED_READS', false), [true, 1, '1'], true);
+            $this->reusePreparedJoins = $this->reusePreparedReads ||
+                in_array(Env::get('FASTLARA_JOIN_STATEMENTS', false), [true, 1, '1'], true);
+
+            if ($this->reusePreparedJoins && $pdo instanceof Closure) {
+                $factory = (new \ReflectionFunction($pdo))->getClosureThis();
+                $this->preparedPdoExposed = ! $factory instanceof ConnectionFactory ||
+                    $factory::class !== ConnectionFactory::class || ! $factory->canUseManagedReadStatements($driver);
+            }
+        }
+
         // First we will setup the default properties. We keep track of the DB
         // name we are connected to since it is needed when some reflective
         // type commands are run such as checking whether a table exists.
@@ -416,16 +455,282 @@ class Connection implements ConnectionInterface
             // For select statements, we'll simply execute the query and return an array
             // of the database result set. Each element in the array will be a single
             // row from the database table, and will either be an array or objects.
-            $statement = $this->prepared(
-                $this->getPdoForSelect($useReadPdo)->prepare($query)
-            );
-
-            $this->bindValues($statement, $this->prepareBindings($bindings));
-
-            $statement->execute();
-
-            return $statement->fetchAll();
+            return $this->executeSelectStatement($query, $bindings, $useReadPdo)->fetchAll();
         });
+    }
+
+    /**
+     * Read positional rows together with their ordered column names.
+     *
+     * @internal
+     */
+    public function selectWithColumnNames($query, $bindings = [], $useReadPdo = true, bool $reusePrepared = false): ?array
+    {
+        return $this->runManagedRead($query, $bindings, $useReadPdo, $reusePrepared,
+            fn (PDOStatement $statement, PDO $pdo) => $this->readJoinedStatement($statement, $pdo));
+    }
+
+    /** @internal */
+    public function selectManagedRows(string $query, array $bindings, array $integerInValues = [], int $integerInOffset = 0): array
+    {
+        return $this->runManagedRead($query, $bindings, true, true,
+            static fn (PDOStatement $statement) => $statement->fetchAll(), $integerInValues, $integerInOffset) ?? [];
+    }
+
+    /** @internal */
+    public function wantsPreparedReads(): bool
+    {
+        return $this->reusePreparedReads && ! $this->preparedPdoExposed;
+    }
+
+    /** @internal */
+    public function wantsPreparedJoins(): bool
+    {
+        return $this->reusePreparedJoins && ! $this->preparedPdoExposed;
+    }
+
+    private static function areManagedReadBindings(array $bindings): bool
+    {
+        if (! array_is_list($bindings)) {
+            return false;
+        }
+
+        foreach ($bindings as $value) {
+            if (! is_int($value) && ! is_string($value)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private function runManagedRead($query, array $bindings, bool $useReadPdo, bool $reusePrepared, Closure $fetch, array $integerInValues = [], int $integerInOffset = 0): ?array
+    {
+        $previous = $this->readingManagedRows;
+        $isMySql = $this::class === MySqlConnection::class;
+        $isSqlite = $this::class === SQLiteConnection::class;
+        $this->readingManagedRows = $reusePrepared && ! $previous &&
+            self::areManagedReadBindings($bindings) &&
+            ($isMySql || $isSqlite) && ! $this->preparedPdoExposed &&
+            \Fiber::getCurrent() === null &&
+            ! extension_loaded('swoole') && ! extension_loaded('openswoole') &&
+            $this->canSelectJoinedRows() &&
+            ($this->events === null || $this->events->canReuseUnobservedStatement());
+
+        try {
+            return $this->run($query, $bindings, function ($query, $bindings) use ($useReadPdo, $fetch, $integerInValues, $integerInOffset, $isMySql) {
+                if ($this->pretending()) {
+                    return null;
+                }
+
+                $pdo = $this->getPdoForSelect($useReadPdo);
+
+                if ($this->readingManagedRows && ! $this->preparedPdoExposed) {
+                    if ($this->preparedPdoVerified !== $pdo) {
+                        $this->preparedReadStatements = [];
+
+                        $validDriverPdo = $isMySql
+                            ? (($pdo::class === PDO::class || (PHP_VERSION_ID >= 80400 && $pdo::class === \Pdo\Mysql::class)) &&
+                                ! $pdo->getAttribute(PDO::ATTR_EMULATE_PREPARES))
+                            : ($pdo::class === PDO::class || (PHP_VERSION_ID >= 80400 && $pdo::class === \Pdo\Sqlite::class));
+
+                        $validPdo = $validDriverPdo &&
+                            ! $pdo->getAttribute(PDO::ATTR_PERSISTENT) &&
+                            $pdo->getAttribute(PDO::ATTR_ERRMODE) === PDO::ERRMODE_EXCEPTION &&
+                            $pdo->getAttribute(PDO::ATTR_STATEMENT_CLASS) === [PDOStatement::class];
+
+                        $this->preparedPdoVerified = $validPdo ? $pdo : null;
+                    }
+
+                    $cached = $this->preparedPdoVerified === $pdo;
+                } else {
+                    $cached = false;
+                }
+
+                try {
+                    if ($cached) {
+                        $statement = $this->preparedReadStatements[$query] ?? null;
+
+                        // Keep the literal statement path for tiny working sets, but
+                        // parameterize integer IN lists once the parameterized form is
+                        // already cached or the cache has multiple entries.
+                        if ($statement === null && $integerInValues !== []) {
+                            $literal = ' in ('.implode(', ', $integerInValues).')';
+                            $placeholder = $isMySql ? 'cast(? as signed)' : '?';
+                            $parameters = ' in ('.implode(', ', array_fill(0, count($integerInValues), $placeholder)).')';
+                            $preparedSql = str_replace($literal, $parameters, $query, $replacements);
+
+                            if ($replacements === 1 &&
+                                (isset($this->preparedReadStatements[$preparedSql]) ||
+                                    count($this->preparedReadStatements) >= 16)) {
+                                $query = $preparedSql;
+                                array_splice($bindings, $integerInOffset, 0, array_values($integerInValues));
+                                $statement = $this->preparedReadStatements[$query] ?? null;
+                            }
+                        }
+
+                        if ($statement !== null) {
+                            if (count($this->preparedReadStatements) > 1 &&
+                                array_key_last($this->preparedReadStatements) !== $query) {
+                                unset($this->preparedReadStatements[$query]);
+                                $this->preparedReadStatements[$query] = $statement;
+                            }
+                        } else {
+                            $statement = $this->prepared($pdo->prepare($query));
+
+                            if (count($this->preparedReadStatements) >= self::MAX_PREPARED_READ_STATEMENTS) {
+                                array_shift($this->preparedReadStatements);
+                            }
+
+                            $this->preparedReadStatements[$query] = $statement;
+                        }
+                    } else {
+                        $this->preparedReadStatements = [];
+                        $statement = $this->prepared($pdo->prepare($query));
+                    }
+
+                    if ($cached) {
+                        foreach ($bindings as $index => $value) {
+                            $statement->bindValue($index + 1, $value, is_int($value) ? PDO::PARAM_INT : PDO::PARAM_STR);
+                        }
+                    } else {
+                        $this->bindValues($statement, $this->prepareBindings($bindings));
+                    }
+                    $statement->execute();
+                    $rows = $fetch($statement, $pdo);
+
+                    if ($cached) {
+                        $statement->closeCursor();
+                    }
+
+                    return $rows;
+                } catch (\Throwable $exception) {
+                    $this->preparedReadStatements = [];
+                    $this->preparedPdoVerified = null;
+
+                    throw $exception;
+                }
+            });
+        } finally {
+            $this->readingManagedRows = $previous;
+        }
+    }
+
+    private function readJoinedStatement(PDOStatement $statement, PDO $pdo): ?array
+    {
+        if ($this::class === MySqlConnection::class && $statement::class === PDOStatement::class &&
+            ($pdo::class === PDO::class || (PHP_VERSION_ID >= 80400 && $pdo::class === \Pdo\Mysql::class)) &&
+            $pdo->getAttribute(PDO::ATTR_CASE) === PDO::CASE_NATURAL) {
+            return $this->fetchJoinedRowsWithNames($statement);
+        }
+
+        $columns = [];
+
+        for ($index = 0, $count = $statement->columnCount(); $index < $count; $index++) {
+            $metadata = $statement->getColumnMeta($index);
+
+            if (! isset($metadata['name'])) {
+                return null;
+            }
+
+            $columns[] = $metadata['name'];
+        }
+
+        return [$columns, $statement->fetchAll(PDO::FETCH_NUM)];
+    }
+
+    /**
+     * PDO's combined fetch exposes the first occurrence of each column name
+     * next to its ordinal. Only repeated names require driver metadata.
+     */
+    private function fetchJoinedRowsWithNames(PDOStatement $statement): ?array
+    {
+        $first = $statement->fetch(PDO::FETCH_BOTH);
+        $count = $statement->columnCount();
+
+        if ($first === false) {
+            $columns = [];
+
+            for ($index = 0; $index < $count; $index++) {
+                $metadata = $statement->getColumnMeta($index);
+
+                if (! isset($metadata['name'])) {
+                    return null;
+                }
+
+                $columns[] = $metadata['name'];
+            }
+
+            return [$columns, []];
+        }
+
+        $columns = [];
+        $row = [];
+        $seen = [];
+        $name = null;
+
+        foreach ($first as $key => $value) {
+            if (is_string($key)) {
+                if ($name !== null) {
+                    return null;
+                }
+
+                $name = $key;
+
+                continue;
+            }
+
+            if ($key !== count($row)) {
+                return null;
+            }
+
+            if ($name === null) {
+                $metadata = $statement->getColumnMeta($key);
+                $name = $metadata['name'] ?? null;
+
+                if ($name === null || ! isset($seen[$name])) {
+                    return null;
+                }
+            }
+
+            $seen[$name] = true;
+            $columns[] = $name;
+            $row[] = $value;
+            $name = null;
+        }
+
+        if ($name !== null || count($row) !== $count) {
+            return null;
+        }
+
+        $rows = $statement->fetchAll(PDO::FETCH_NUM);
+        array_unshift($rows, $row);
+
+        return [$columns, $rows];
+    }
+
+    /** @internal */
+    public function canSelectJoinedRows(): bool
+    {
+        return in_array($this::class, [MySqlConnection::class, SQLiteConnection::class], true) &&
+            $this->fetchMode === PDO::FETCH_OBJ && $this->beforeExecutingCallbacks === [] &&
+            $this->readPdo === null && $this->tablePrefix === '' &&
+            ! $this->pretending() && $this->transactionLevel() === 0 &&
+            ($this->events === null || ($this->events::class === \Illuminate\Events\Dispatcher::class &&
+                ! $this->events->hasListeners(QueryExecuted::class) &&
+                ! $this->events->hasListeners(StatementPrepared::class)));
+    }
+
+    private function executeSelectStatement($query, $bindings, $useReadPdo)
+    {
+        $statement = $this->prepared(
+            $this->getPdoForSelect($useReadPdo)->prepare($query)
+        );
+
+        $this->bindValues($statement, $this->prepareBindings($bindings));
+        $statement->execute();
+
+        return $statement;
     }
 
     /**
@@ -522,7 +827,18 @@ class Connection implements ConnectionInterface
      */
     protected function getPdoForSelect($useReadPdo = true)
     {
-        return $useReadPdo ? $this->getReadPdo() : $this->getPdo();
+        if ($this->preparedPdoExposed) {
+            return $useReadPdo ? $this->getReadPdo() : $this->getPdo();
+        }
+
+        $previous = $this->resolvingSelectPdo;
+        $this->resolvingSelectPdo = true;
+
+        try {
+            return $useReadPdo ? $this->getReadPdo() : $this->getPdo();
+        } finally {
+            $this->resolvingSelectPdo = $previous;
+        }
     }
 
     /**
@@ -575,7 +891,7 @@ class Connection implements ConnectionInterface
                 return true;
             }
 
-            $statement = $this->getPdo()->prepare($query);
+            $statement = $this->getPdoForSelect(false)->prepare($query);
 
             $this->bindValues($statement, $this->prepareBindings($bindings));
 
@@ -602,7 +918,7 @@ class Connection implements ConnectionInterface
             // For update or delete statements, we want to get the number of rows affected
             // by the statement and return that back to the developer. We'll first need
             // to execute the statement and then we'll use PDO to fetch the affected.
-            $statement = $this->getPdo()->prepare($query);
+            $statement = $this->getPdoForSelect(false)->prepare($query);
 
             $this->bindValues($statement, $this->prepareBindings($bindings));
 
@@ -779,6 +1095,10 @@ class Connection implements ConnectionInterface
      */
     protected function run($query, $bindings, Closure $callback)
     {
+        if (! $this->readingManagedRows && $this->preparedReadStatements !== []) {
+            $this->preparedReadStatements = [];
+        }
+
         foreach ($this->beforeExecutingCallbacks as $beforeExecutingCallback) {
             $beforeExecutingCallback($query, $bindings, $this);
         }
@@ -1251,9 +1571,23 @@ class Connection implements ConnectionInterface
      */
     public function getPdo()
     {
+        if (! $this->preparedPdoExposed && ! $this->resolvingSelectPdo) {
+            $this->disablePreparedReadCache();
+        }
+
         $this->latestPdoTypeRetrieved = 'write';
 
         if ($this->pdo instanceof Closure) {
+            if (! $this->preparedPdoExposed) {
+                $factory = (new \ReflectionFunction($this->pdo))->getClosureThis();
+                $driver = $this::class === MySqlConnection::class ? 'mysql' : 'sqlite';
+
+                if (! $factory instanceof ConnectionFactory || $factory::class !== ConnectionFactory::class ||
+                    ! $factory->canUseManagedReadStatements($driver)) {
+                    $this->disablePreparedReadCache();
+                }
+            }
+
             return $this->pdo = call_user_func($this->pdo);
         }
 
@@ -1267,6 +1601,8 @@ class Connection implements ConnectionInterface
      */
     public function getRawPdo()
     {
+        $this->disablePreparedReadCache();
+
         return $this->pdo;
     }
 
@@ -1277,6 +1613,10 @@ class Connection implements ConnectionInterface
      */
     public function getReadPdo()
     {
+        if (! $this->preparedPdoExposed && ! $this->resolvingSelectPdo) {
+            $this->disablePreparedReadCache();
+        }
+
         if ($this->transactions > 0) {
             return $this->getPdo();
         }
@@ -1302,7 +1642,16 @@ class Connection implements ConnectionInterface
      */
     public function getRawReadPdo()
     {
+        $this->disablePreparedReadCache();
+
         return $this->readPdo;
+    }
+
+    private function disablePreparedReadCache(): void
+    {
+        $this->preparedPdoExposed = true;
+        $this->preparedReadStatements = [];
+        $this->preparedPdoVerified = null;
     }
 
     /**
@@ -1313,6 +1662,8 @@ class Connection implements ConnectionInterface
      */
     public function setPdo($pdo)
     {
+        $this->disablePreparedReadCache();
+
         $this->transactions = 0;
 
         $this->pdo = $pdo;
@@ -1328,6 +1679,8 @@ class Connection implements ConnectionInterface
      */
     public function setReadPdo($pdo)
     {
+        $this->disablePreparedReadCache();
+
         $this->readPdo = $pdo;
 
         return $this;

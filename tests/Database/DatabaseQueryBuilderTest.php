@@ -7,8 +7,10 @@ use Carbon\Carbon;
 use Closure;
 use DateTime;
 use ErrorException;
+use Illuminate\Container\Container;
 use Illuminate\Contracts\Database\Query\ConditionExpression;
 use Illuminate\Database\Connection;
+use Illuminate\Database\Connectors\ConnectionFactory;
 use Illuminate\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\Query\Expression as Raw;
@@ -22,6 +24,7 @@ use Illuminate\Database\Query\JoinClause;
 use Illuminate\Database\Query\Processors\MySqlProcessor;
 use Illuminate\Database\Query\Processors\PostgresProcessor;
 use Illuminate\Database\Query\Processors\Processor;
+use Illuminate\Database\QueryException;
 use Illuminate\Database\RecordNotFoundException;
 use Illuminate\Pagination\AbstractPaginator as Paginator;
 use Illuminate\Pagination\Cursor;
@@ -7550,5 +7553,213 @@ SQL;
             new Grammar($connection),
             m::mock(Processor::class),
         ])->makePartial();
+    }
+
+    public function testManagedPreparedReadsSupportMultiWhereOrderByLimitInRawLruInvalidationAndFibers()
+    {
+        $key = 'FASTLARA_PREPARED_READS';
+        $previousEnv = $_ENV[$key] ?? null;
+        $previousServer = $_SERVER[$key] ?? null;
+        $_ENV[$key] = $_SERVER[$key] = '1';
+
+        $connection = null;
+
+        try {
+            $connection = (new ConnectionFactory(new Container))->make([
+                'driver' => 'sqlite',
+                'database' => ':memory:',
+                'prefix' => '',
+            ]);
+
+            $connection->statement('create table items (id integer primary key, status text, author_id integer, score integer, deleted_at text)');
+            $connection->table('items')->insert([
+                ['id' => 1, 'status' => 'active', 'author_id' => 1, 'score' => 90, 'deleted_at' => null],
+                ['id' => 2, 'status' => 'active', 'author_id' => 1, 'score' => 60, 'deleted_at' => null],
+                ['id' => 3, 'status' => 'active', 'author_id' => 2, 'score' => 80, 'deleted_at' => null],
+                ['id' => 4, 'status' => 'draft', 'author_id' => 2, 'score' => 95, 'deleted_at' => null],
+                ['id' => 5, 'status' => 'active', 'author_id' => 3, 'score' => 70, 'deleted_at' => '2026-01-01 00:00:00'],
+                ['id' => 6, 'status' => 'active', 'author_id' => 3, 'score' => 85, 'deleted_at' => null],
+            ]);
+
+            $cache = new \ReflectionProperty(Connection::class, 'preparedReadStatements');
+
+            $first = $connection->table('items')
+                ->where('status', '=', 'active')
+                ->where('score', '>=', 60)
+                ->where('author_id', '<>', 99)
+                ->whereNull('deleted_at')
+                ->orderBy('score', 'desc')
+                ->orderBy('id', 'asc')
+                ->limit(2)
+                ->offset(1)
+                ->get();
+            $this->assertSame([6, 3], $first->pluck('id')->all());
+            $this->assertCount(1, $cache->getValue($connection));
+
+            $second = $connection->table('items')
+                ->where('status', '=', 'draft')
+                ->where('score', '>=', 50)
+                ->where('author_id', '<>', 1)
+                ->whereNull('deleted_at')
+                ->orderBy('score', 'desc')
+                ->orderBy('id', 'asc')
+                ->limit(2)
+                ->offset(0)
+                ->get();
+            $this->assertSame([4], $second->pluck('id')->all());
+            $this->assertCount(2, $cache->getValue($connection));
+
+            $beforeReuse = $cache->getValue($connection);
+            $third = $connection->table('items')
+                ->where('status', '=', 'active')
+                ->where('score', '>=', 85)
+                ->where('author_id', '<>', 2)
+                ->whereNull('deleted_at')
+                ->orderBy('score', 'desc')
+                ->orderBy('id', 'asc')
+                ->limit(2)
+                ->offset(0)
+                ->get();
+            $this->assertSame([1, 6], $third->pluck('id')->all());
+            $this->assertSame($beforeReuse, $cache->getValue($connection));
+
+            for ($i = 0; $i < 16; $i++) {
+                $connection->table('items')->where('score', '>=', 0)->limit($i + 1)->get();
+            }
+            $this->assertGreaterThanOrEqual(16, count($cache->getValue($connection)));
+
+            $inRawA = $connection->table('items')
+                ->where('status', '=', 'active')
+                ->whereIntegerInRaw('author_id', [1, 3])
+                ->where('score', '>=', 75)
+                ->whereNull('deleted_at')
+                ->orderBy('id', 'desc')
+                ->limit(5)
+                ->get();
+            $this->assertSame([6, 1], $inRawA->pluck('id')->all());
+
+            $inRawB = $connection->table('items')
+                ->where('status', '=', 'active')
+                ->whereIntegerInRaw('author_id', [2, 3])
+                ->where('score', '>=', 75)
+                ->whereNull('deleted_at')
+                ->orderBy('id', 'desc')
+                ->limit(5)
+                ->get();
+            $this->assertSame([6, 3], $inRawB->pluck('id')->all());
+
+            $cachedSqls = array_keys($cache->getValue($connection));
+            $this->assertContains(
+                'select * from "items" where "status" = ? and "author_id" in (?, ?) and "score" >= ? and "deleted_at" is null order by "id" desc limit 5',
+                $cachedSqls
+            );
+
+            // Bounded LRU eviction (MAX_PREPARED_READ_STATEMENTS = 32).
+            $connection->select('select 1');
+            $this->assertSame([], $cache->getValue($connection));
+
+            for ($limit = 1; $limit <= 32; $limit++) {
+                $connection->table('items')->where('status', 'active')->limit($limit)->get();
+            }
+            $this->assertCount(32, $cache->getValue($connection));
+            $keys = array_keys($cache->getValue($connection));
+            $firstKey = $keys[0];
+            $secondKey = $keys[1];
+
+            $connection->table('items')->where('status', 'active')->limit(1)->get();
+            $connection->table('items')->where('status', 'active')->limit(33)->get();
+
+            $afterEviction = array_keys($cache->getValue($connection));
+            $this->assertCount(32, $afterEviction);
+            $this->assertContains($firstKey, $afterEviction);
+            $this->assertNotContains($secondKey, $afterEviction);
+
+            // Writes and DDL clear cache without permanently disabling future reuse.
+            $connection->table('items')->insert([
+                'id' => 7, 'status' => 'active', 'author_id' => 1, 'score' => 99, 'deleted_at' => null,
+            ]);
+            $this->assertSame([], $cache->getValue($connection));
+
+            $top = $connection->table('items')->where('status', 'active')->orderBy('score', 'desc')->limit(1)->first();
+            $this->assertSame(7, $top->id);
+            $this->assertCount(1, $cache->getValue($connection));
+
+            $connection->statement('alter table items add column tag text default "v2"');
+            $this->assertSame([], $cache->getValue($connection));
+            $afterAlter = $connection->table('items')->where('id', 7)->first();
+            $this->assertSame('v2', $afterAlter->tag);
+            $this->assertCount(1, $cache->getValue($connection));
+
+            try {
+                $connection->table('nonexistent_table')->where('id', 1)->get();
+                $this->fail('Expected QueryException');
+            } catch (QueryException) {
+                $this->assertSame([], $cache->getValue($connection));
+            }
+
+            // Unsafe query shapes bypass prepared cache cleanly.
+            $connection->table('items')->where('id', 1)->first();
+            $this->assertCount(1, $cache->getValue($connection));
+            $this->assertCount(2, $connection->table('items')->where('id', 1)->orWhere('id', 2)->get());
+            $this->assertSame([], $cache->getValue($connection));
+            $this->assertGreaterThan(0, $connection->table('items')->where('status', 'like', 'act%')->get()->count());
+            $this->assertSame([], $cache->getValue($connection));
+
+            // Fiber execution bypasses prepared read caching safely.
+            $connection->table('items')->where('id', 1)->first();
+            $this->assertCount(1, $cache->getValue($connection));
+            $fiber = new \Fiber(fn () => $connection->table('items')->where('id', 2)->first());
+            $fiber->start();
+            $this->assertSame(2, $fiber->getReturn()->id);
+            $this->assertSame([], $cache->getValue($connection));
+
+            // Split read/write connection disables prepared read caching and honors sticky reads.
+            $readWriteConnection = (new ConnectionFactory(new Container))->make([
+                'driver' => 'sqlite',
+                'sticky' => true,
+                'read' => ['database' => ':memory:'],
+                'write' => ['database' => ':memory:'],
+                'prefix' => '',
+            ]);
+            try {
+                $readPdo = $readWriteConnection->getReadPdo();
+                $readPdo->exec('create table split_items (id integer primary key, label text)');
+                $readPdo->exec("insert into split_items (id, label) values (1, 'from-read')");
+
+                $readWriteConnection->getPdo()->exec('create table split_items (id integer primary key, label text)');
+                $readWriteConnection->getPdo()->exec("insert into split_items (id, label) values (1, 'from-write')");
+
+                $this->assertSame('from-read', $readWriteConnection->table('split_items')->where('id', 1)->first()->label);
+                $this->assertSame([], $cache->getValue($readWriteConnection));
+
+                $readWriteConnection->recordsHaveBeenModified(true);
+                $this->assertSame('from-write', $readWriteConnection->table('split_items')->where('id', 1)->first()->label);
+                $this->assertSame([], $cache->getValue($readWriteConnection));
+            } finally {
+                $readWriteConnection->disconnect();
+            }
+
+            // Direct getPdo() permanently disables prepared read caching on that connection.
+            $connection->table('items')->where('id', 1)->first();
+            $this->assertCount(1, $cache->getValue($connection));
+            $connection->getPdo();
+            $this->assertSame([], $cache->getValue($connection));
+            $this->assertSame(1, $connection->table('items')->where('id', 1)->first()->id);
+            $this->assertSame([], $cache->getValue($connection));
+        } finally {
+            $connection?->disconnect();
+
+            if ($previousEnv === null) {
+                unset($_ENV[$key]);
+            } else {
+                $_ENV[$key] = $previousEnv;
+            }
+
+            if ($previousServer === null) {
+                unset($_SERVER[$key]);
+            } else {
+                $_SERVER[$key] = $previousServer;
+            }
+        }
     }
 }
