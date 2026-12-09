@@ -3,9 +3,13 @@
 namespace Illuminate\Tests\Routing;
 
 use ArrayIterator;
+use Illuminate\Container\Container;
+use Illuminate\Events\Dispatcher;
 use Illuminate\Http\Request;
+use Illuminate\Routing\CompiledRouteCollection;
 use Illuminate\Routing\Route;
 use Illuminate\Routing\RouteCollection;
+use Illuminate\Routing\Router;
 use LogicException;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\HttpKernel\Exception\MethodNotAllowedHttpException;
@@ -358,5 +362,58 @@ class RouteCollectionTest extends TestCase
 
         $this->assertCount(2, $this->routeCollection->getRoutes());
         $this->assertEquals('first', $this->routeCollection->match($request)->getName());
+    }
+
+    public function testCompiledRouteCollectionFastPathPreservesEdgeCasesAndRequestIsolation(): void
+    {
+        $this->routeCollection->add(
+            new Route('GET', '/', ['uses' => 'HomeController@index', 'as' => 'home'])
+        );
+        $this->routeCollection->add(
+            new Route('GET', 'users/{id}', ['uses' => 'UsersController@show', 'as' => 'users.show'])
+        );
+        $this->routeCollection->add(
+            new Route('GET', 'health', ['uses' => 'HealthController@index', 'as' => 'health'])
+        );
+
+        $compiled = $this->routeCollection->toCompiledRouteCollection(
+            new Router(new Dispatcher, new Container),
+            new Container
+        );
+
+        $this->assertSame('home', $compiled->match(Request::create('/', 'GET'))->getName());
+        $this->assertSame('home', $compiled->match(Request::create('/?foo=bar', 'GET'))->getName());
+
+        $health = $compiled->match(Request::create('/health', 'GET'));
+        $this->assertSame('health', $health->getName());
+        $this->assertSame([], $health->parameters());
+
+        $first = $compiled->match(Request::create('/users/42', 'GET'));
+        $this->assertSame('users.show', $first->getName());
+        $this->assertSame(['id' => '42'], $first->parameters());
+
+        $trailing = $compiled->match(Request::create('/users/99/', 'GET'));
+        $this->assertSame('users.show', $trailing->getName());
+        $this->assertSame(['id' => '99'], $trailing->parameters());
+
+        $subDirRequest = Request::create('/sub/users/77/', 'GET', [], [], [], [
+            'SCRIPT_NAME' => '/sub/index.php',
+            'SCRIPT_FILENAME' => '/var/www/sub/index.php',
+        ]);
+        $subDirMatched = $compiled->match($subDirRequest);
+        $this->assertSame('users.show', $subDirMatched->getName());
+        $this->assertSame(['id' => '77'], $subDirMatched->parameters());
+
+        $customRequest = new class extends Request
+        {
+        };
+        $matchedCustom = $compiled->match($customRequest::create('/users/55', 'GET'));
+        $this->assertSame('users.show', $matchedCustom->getName());
+        $this->assertSame(['id' => '55'], $matchedCustom->parameters());
+
+        $compiled->add(new Route('GET', 'dynamic/{slug}', ['uses' => 'DynamicController@show', 'as' => 'dynamic.show']));
+        $dynamic = $compiled->match(Request::create('/dynamic/hello', 'GET'));
+        $this->assertSame('dynamic.show', $dynamic->getName());
+        $this->assertSame(['slug' => 'hello'], $dynamic->parameters());
     }
 }
