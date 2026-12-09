@@ -32,6 +32,53 @@ class EventsDispatcherTest extends TestCase
         $this->assertSame('barbar', $_SERVER['__event.test']);
     }
 
+    public function testListenersAreSnapshottedBeforeDispatchAndCanBeChangedForTheNextDispatch()
+    {
+        $dispatcher = new Dispatcher;
+
+        $dispatcher->listen('event', function ($value) use ($dispatcher) {
+            $dispatcher->forget('event');
+            $dispatcher->listen('event', fn ($value) => 'new-'.$value);
+
+            return 'first-'.$value;
+        });
+        $dispatcher->listen('event', fn ($value) => 'second-'.$value);
+
+        $this->assertSame(['first-value', 'second-value'], $dispatcher->dispatch('event', ['named' => 'value']));
+        $this->assertSame(['new-value'], $dispatcher->dispatch('event', ['named' => 'value']));
+    }
+
+    public function testCompiledObjectEventsReflectNewListenersAndDeferral()
+    {
+        $dispatcher = new Dispatcher;
+        $event = new AnotherEvent;
+
+        $this->assertSame([], $dispatcher->dispatch($event));
+        $this->assertSame([], $dispatcher->dispatch($event));
+
+        $dispatcher->listen(SomeEventInterface::class, fn () => 'interface');
+        $dispatcher->listen(AnotherEvent::class, fn () => 'class');
+
+        $this->assertSame(['class', 'interface'], $dispatcher->dispatch($event));
+        $this->assertSame(['class', 'interface'], $dispatcher->dispatch($event));
+
+        $dispatcher->forget(AnotherEvent::class);
+        $this->assertSame(['interface'], $dispatcher->dispatch($event));
+        $dispatcher->forget(SomeEventInterface::class);
+        $this->assertSame([], $dispatcher->dispatch($event));
+
+        $received = [];
+        $dispatcher->defer(function () use ($dispatcher, $event, &$received) {
+            $this->assertNull($dispatcher->dispatch($event));
+            $dispatcher->listen(AnotherEvent::class, function ($event) use (&$received) {
+                $received[] = $event;
+            });
+            $this->assertSame([], $received);
+        });
+
+        $this->assertSame([$event], $received);
+    }
+
     public function testDeferEventExecution()
     {
         unset($_SERVER['__event.test']);
@@ -580,6 +627,32 @@ class EventsDispatcherTest extends TestCase
         $d->dispatch('event');
 
         $this->assertEquals(4, TestListener::$counter);
+        TestListener::$counter = 0;
+    }
+
+    public function testDirectDispatchCachesArrayTupleListenersAndInvalidatesUnobservedStringFastExit()
+    {
+        TestListener::$counter = 0;
+        $d = new Dispatcher;
+
+        $this->assertSame([], $d->dispatch('unobserved.event', ['a', 'b']));
+        $this->assertNull($d->until('unobserved.event', ['a', 'b']));
+
+        $received = [];
+        $d->listen('unobserved.event', function ($first, $second) use (&$received) {
+            $received[] = [$first, $second];
+
+            return 'ok';
+        });
+
+        $this->assertSame(['ok'], $d->dispatch('unobserved.event', ['x', 'y']));
+        $this->assertSame(['ok'], $d->dispatch('unobserved.event', ['second' => 'a', 'first' => 'b']));
+        $this->assertSame([['x', 'y'], ['a', 'b']], $received);
+
+        $d->listen('tuple.event', [TestListener::class, 'handle']);
+        $d->dispatch('tuple.event');
+        $d->dispatch('tuple.event');
+        $this->assertSame(2, TestListener::$counter);
         TestListener::$counter = 0;
     }
 

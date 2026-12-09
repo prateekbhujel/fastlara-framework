@@ -46,6 +46,13 @@ class Dispatcher implements DispatcherContract
     protected $listeners = [];
 
     /**
+     * Resolved registration order for loaded events without wildcard listeners.
+     *
+     * @var array<string, array>
+     */
+    private array $directListenerPlans = [];
+
+    /**
      * The wildcard listeners.
      *
      * @var array<string, \Closure|string>
@@ -127,6 +134,8 @@ class Dispatcher implements DispatcherContract
             $listener = $listener->resolve();
         }
 
+        $this->directListenerPlans = [];
+
         foreach ((array) $events as $event) {
             if (str_contains($event, '*')) {
                 $this->setupWildcardListen($event, $listener);
@@ -161,6 +170,24 @@ class Dispatcher implements DispatcherContract
         return isset($this->listeners[$eventName]) ||
                isset($this->wildcards[$eventName]) ||
                $this->hasWildcardListeners($eventName);
+    }
+
+    /**
+     * Determine whether an ordinary named, non-broadcast event has no work.
+     *
+     * @internal
+     */
+    public function canSkipUnobservedEvent(string $event): bool
+    {
+        return $this::class === self::class && ! $this->deferringEvents &&
+            ! class_exists($event, false) && ! $this->hasListeners($event);
+    }
+
+    /** @internal */
+    public function canReuseUnobservedStatement(): bool
+    {
+        return $this::class === self::class && ! $this->deferringEvents &&
+            ! $this->hasListeners(\Illuminate\Database\Events\StatementPrepared::class);
     }
 
     /**
@@ -272,10 +299,40 @@ class Dispatcher implements DispatcherContract
         // When the given "event" is actually an object, we will assume it is an event
         // object, and use the class as the event name and this event itself as the
         // payload to the handler, which makes object-based events quite simple.
-        [$isEventObject, $parsedEvent, $parsedPayload] = [
-            is_object($event),
-            ...$this->parseEventAndPayload($event, $payload),
-        ];
+        if ($this::class === self::class) {
+            if (is_object($event)) {
+                $isEventObject = true;
+                $parsedEvent = $event::class;
+
+                if (! $this->deferringEvents && $this->wildcards === [] &&
+                    ($this->directListenerPlans[$parsedEvent] ?? null) === [] &&
+                    ! $event instanceof ShouldBroadcast && ! $event instanceof ShouldDispatchAfterCommit) {
+                    return $halt ? null : [];
+                }
+
+                $parsedPayload = [$event];
+            } elseif (is_string($event)) {
+                if (! $this->deferringEvents && $this->wildcards === [] &&
+                    (($this->directListenerPlans[$event] ?? null) === [] || (! isset($this->listeners[$event]) && ! class_exists($event, false))) &&
+                    ($payload === [] || (! ($payload instanceof ShouldBroadcast) && (! is_array($payload) || ! ($payload[0] ?? null) instanceof ShouldBroadcast)))) {
+                    return $halt ? null : [];
+                }
+
+                $isEventObject = false;
+                $parsedEvent = $event;
+                $parsedPayload = is_array($payload) ? $payload : Arr::wrap($payload);
+            } else {
+                [$isEventObject, $parsedEvent, $parsedPayload] = [
+                    false,
+                    ...$this->parseEventAndPayload($event, $payload),
+                ];
+            }
+        } else {
+            [$isEventObject, $parsedEvent, $parsedPayload] = [
+                is_object($event),
+                ...$this->parseEventAndPayload($event, $payload),
+            ];
+        }
 
         if ($this->shouldDeferEvent($parsedEvent)) {
             $this->deferredEvents[] = func_get_args();
@@ -315,8 +372,29 @@ class Dispatcher implements DispatcherContract
 
         $responses = [];
 
-        foreach ($this->getListeners($event) as $listener) {
-            $response = $listener($event, $payload);
+        // Ordinary and interface listeners can be invoked directly. Keep the
+        // prepared-listener path for wildcard listeners and custom dispatchers.
+        $direct = $this::class === self::class && is_string($event) &&
+            $this->wildcards === [];
+
+        $listeners = $direct
+            ? ($this->directListenerPlans[$event] ?? $this->compileDirectListeners($event))
+            : $this->getListeners($event);
+
+        $directArgs = $direct
+            ? (array_is_list($payload) ? $payload : array_values($payload))
+            : null;
+
+        foreach ($listeners as $listener) {
+            if ($direct) {
+                if (is_string($listener) || (is_array($listener) && isset($listener[0]) && is_string($listener[0]))) {
+                    $listener = $this->createClassCallable($listener);
+                }
+
+                $response = $listener(...$directArgs);
+            } else {
+                $response = $listener($event, $payload);
+            }
 
             // If a response is returned from the listener and event halting is enabled
             // we will just return this response, and not call the rest of the event
@@ -336,6 +414,30 @@ class Dispatcher implements DispatcherContract
         }
 
         return $halt ? null : $responses;
+    }
+
+    /**
+     * Cache listener registrations, never resolved listener instances or results.
+     */
+    private function compileDirectListeners(string $event): array
+    {
+        $listeners = $this->listeners[$event] ?? [];
+
+        if (! class_exists($event, false)) {
+            return $listeners;
+        }
+
+        foreach (class_implements($event) as $interface) {
+            if (isset($this->listeners[$interface])) {
+                $listeners = array_merge($listeners, $this->listeners[$interface]);
+            }
+        }
+
+        if (count($this->directListenerPlans) < 256) {
+            $this->directListenerPlans[$event] = $listeners;
+        }
+
+        return $listeners;
     }
 
     /**
@@ -521,15 +623,35 @@ class Dispatcher implements DispatcherContract
      */
     protected function createClassCallable($listener)
     {
-        [$class, $method] = is_array($listener)
-            ? $listener
-            : $this->parseClassCallable($listener);
+        static $signatures = [];
 
-        if (! method_exists($class, $method)) {
-            $method = '__invoke';
+        $signatureKey = $this::class === self::class
+            ? (is_string($listener)
+                ? $listener
+                : (is_array($listener) && count($listener) === 2 && is_string($listener[0]) && is_string($listener[1])
+                    ? $listener[0].'@'.$listener[1]
+                    : null))
+            : null;
+
+        if ($signatureKey !== null && isset($signatures[$signatureKey])) {
+            [$class, $method, $queued] = $signatures[$signatureKey];
+        } else {
+            [$class, $method] = is_array($listener)
+                ? $listener
+                : $this->parseClassCallable($listener);
+
+            if (! method_exists($class, $method)) {
+                $method = '__invoke';
+            }
+
+            $queued = $this->handlerShouldBeQueued($class);
+
+            if ($signatureKey !== null && is_string($class) && class_exists($class, false) && count($signatures) < 1024) {
+                $signatures[$signatureKey] = [$class, $method, $queued];
+            }
         }
 
-        if ($this->handlerShouldBeQueued($class)) {
+        if ($queued) {
             return $this->createQueuedHandlerCallable($class, $method);
         }
 
@@ -563,9 +685,7 @@ class Dispatcher implements DispatcherContract
     protected function handlerShouldBeQueued($class)
     {
         try {
-            return (new ReflectionClass($class))->implementsInterface(
-                ShouldQueue::class
-            );
+            return is_a($class, ShouldQueue::class, true);
         } catch (Exception) {
             return false;
         }
@@ -754,6 +874,8 @@ class Dispatcher implements DispatcherContract
      */
     public function forget($event)
     {
+        $this->directListenerPlans = [];
+
         if (str_contains($event, '*')) {
             unset($this->wildcards[$event]);
         } else {
